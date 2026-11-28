@@ -24,25 +24,32 @@ if not API_KEY:
 PROMPT = """今日は__TODAY__です。以下は、アニメ「ブルーロック」に関するニュース記事の見出し一覧です。
 各行は「番号|公開日|見出し」です。
 
-見出しから、日付が書かれているグッズ・書籍・Blu-ray・イベント・コラボ・カフェ・くじなどの予定を抜き出し、JSONだけで返してください。
+見出しから、グッズ・書籍・Blu-ray・イベント・コラボ・カフェ・くじなどの予定を抜き出し、JSONだけで返してください。
+日付が確定しているものは "events"、月までしか分からないものは "undated" に入れてください。
 
 ルール:
 - 舞台、実写、ドラマ、俳優の話題は除外
-- アニメ本編の放送・配信、日付が書かれていない情報は除外
+- アニメ本編の放送・配信は除外
+- 日付も月も書かれていない情報は、どちらにも入れない
 - 見出しに書かれていないことは推測しない
-- 1つの記事から複数の予定を作ってよい（予約開始日と発売日が両方あるときなど）
+- 1つの記事から複数の予定を作ってよい（予約開始日は日付が確定、発売は「下旬」など、という場合は、予約を events、発売を undated に入れる）
 - 同じ内容の重複は1つにまとめる
 - 年が書かれていなければ公開日から推定する
 - name: 短く。グッズ名・商品名・イベント名・店名だけ。「予約」「発売」は含めない
   例: まるほぺ / ウエハース / 単行本41巻 / アニメイトカフェ / カラオケBanBan
 - kind: 予約開始なら"予約"、発売なら"発売"、イベント・カフェ・ポップアップ等なら"イベント"
-- start: 開始日 YYYY-MM-DD、end: 終了日 YYYY-MM-DD（1日だけならnull）
-- place: 場所（見出しに書かれている場合のみ、なければnull）
-- note: 1行の概要。「12月下旬発売」などあいまいな情報もここに入れる（なければnull）
+- events の項目
+  - start: 開始日 YYYY-MM-DD、end: 終了日 YYYY-MM-DD（1日だけならnull）
+  - place: 場所（見出しに書かれている場合のみ、なければnull）
+  - note: 1行の概要（なければnull）
+- undated の項目
+  - month: 月 YYYY-MM
+  - when: 「上旬」「中旬」「下旬」「月内」など、見出しに書かれた表現（なければnull）
 - article: 元になった記事の番号
 
 返す形式:
-{"events":[{"article":0,"name":"","kind":"","start":"","end":null,"place":null,"note":null}]}
+{"events":[{"article":0,"name":"","kind":"","start":"","end":null,"place":null,"note":null}],
+ "undated":[{"article":0,"name":"","kind":"","month":"","when":null}]}
 
 見出し一覧:
 __ARTICLES__
@@ -118,6 +125,7 @@ def ask(prompt):
 
 
 events = {}
+pending = {}   # 日付未定: (name, kind, "YYYY-MM") -> when
 failed = False
 
 for i in range(0, len(items), 25):
@@ -151,11 +159,36 @@ for i in range(0, len(items), 25):
         desc = "\n".join(x for x in [ev.get("note"), "記事: " + title, link] if x)
         events[key] = dict(d=d, last=last, summary=summary,
                            place=ev.get("place"), desc=desc, link=link)
+    for ev in res.get("undated", []):
+        try:
+            name = re.sub(r"(予約開始|予約|発売)$", "", str(ev["name"]).strip())
+            kind = ev["kind"]
+            month = str(ev["month"])[:7]
+            date.fromisoformat(month + "-01")
+            when = str(ev.get("when") or "").strip()
+        except Exception:
+            continue
+        if not name or kind not in ("予約", "発売", "イベント"):
+            continue
+        if month < today.strftime("%Y-%m"):
+            continue
+        pending[(name, kind, month)] = when
 
 # 失敗したときは古いbluelock.icsを残すため、ここで止める
 if failed:
     print("Geminiの処理に失敗したので、カレンダーは更新しません")
     sys.exit(1)
+
+# 日付が確定した予定と重なるものは、月のメモから外す
+months = {}
+for (name, kind, month), when in pending.items():
+    if any(k2 == kind and (name in n2 or n2 in name) for (n2, k2, d2) in events):
+        continue
+    label = name + (kind if kind in ("予約", "発売") else "")
+    m = int(month[5:7])
+    line = f"・{label}（{m}月{when}）" if when else f"・{label}（{m}月・日付未定）"
+    months.setdefault(month, []).append(line)
+print("日付未定のメモ:", sum(len(v) for v in months.values()), "件")
 
 
 def esc(s):
@@ -178,6 +211,19 @@ for key, v in events.items():
         lines.append("LOCATION:" + esc(v["place"]))
     lines += ["DESCRIPTION:" + esc(v["desc"]),
               "URL:" + v["link"], "END:VEVENT"]
+
+# 日付未定のメモ（月ごとに1つ、その月の1日）
+for month, memo in sorted(months.items()):
+    d = date.fromisoformat(month + "-01")
+    end = d + timedelta(days=1)
+    uid = hashlib.md5(("monthly|" + month).encode()).hexdigest()
+    lines += ["BEGIN:VEVENT", f"UID:{uid}@bluelock",
+              f"DTSTAMP:{today:%Y%m%d}T000000Z",
+              f"DTSTART;VALUE=DATE:{d:%Y%m%d}",
+              f"DTEND;VALUE=DATE:{end:%Y%m%d}",
+              "SUMMARY:" + esc(f"【日付未定】{int(month[5:7])}月分") + MARK,
+              "DESCRIPTION:" + esc("\n".join(memo)),
+              "END:VEVENT"]
 lines.append("END:VCALENDAR")
 
 with open("bluelock.ics", "w", encoding="utf-8", newline="") as f:
