@@ -1,4 +1,5 @@
 import feedparser, re, hashlib, urllib.parse, json, os, sys, time
+import html as htmllib
 import requests
 from datetime import date, timedelta
 
@@ -15,10 +16,15 @@ QUERIES = ["ブルーロック 発売", "ブルーロック 予約", "ブルー�
            "ブルーロック 決定", "ブルーロック アニメ",
            "ブルーロック イベント", "ブルーロック コラボ"]
 
-# 見出しにこの言葉があったらAIに渡さず除外（自由に追加OK）
+# アニメ!アニメ!の「ブルーロック」一覧ページ（新しい記事が上）
+ANIME_URL = ("https://animeanime.jp/special/1819/recent/"
+             "%E3%83%96%E3%83%AB%E3%83%BC%E3%83%AD%E3%83%83%E3%82%AF")
+ANIME_PAGES = 2  # 何ページ目まで読むか
+
+# 見出しにこの言葉があったらAIに渡さず除外（Googleニュースの記事だけ。自由に追加OK）
 EXCLUDE = ["舞台", "実写", "THE STAGE", "ミュージカル", "綱啓永", "高橋", "菊池"]
 
-# Geminiに渡す見出しの最大数
+# Geminiに渡す記事の最大数
 MAX_ARTICLES = 60
 
 # 使うモデル名（上から順に試す）
@@ -51,37 +57,38 @@ KINDS = ("予約", "発売", "イベント")
 
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
-PROMPT_A = """今日は__TODAY__です。以下は、アニメ「ブルーロック」に関するニュース記事の見出し一覧です。
-各行は「番号|公開日|見出し」です。
+PROMPT_A = """今日は__TODAY__です。以下は、アニメ「ブルーロック」に関するニュース記事の一覧です。
+各行は「番号|公開日|見出し（と、記事の冒頭の概要）」です。公開日は、記事が出た日で、予定の日付ではありません。
 
-見出しから、グッズ・書籍・Blu-ray・イベント・コラボ・カフェ・くじなどの予定を抜き出し、JSONだけで返してください。
+見出しと概要から、グッズ・書籍・Blu-ray・イベント・コラボ・カフェ・くじなどの予定を抜き出し、JSONだけで返してください。
 日付が確定しているものは "events"、月までしか分からないものは "undated" に入れてください。
 
 ルール:
 - 舞台、実写、ドラマ、俳優の話題は除外
 - アニメ本編の放送・配信は除外
 - 日付も月も書かれていない情報は、どちらにも入れない
-- 見出しに書かれていないことは推測しない
+- 見出しと概要に書かれていないことは推測しない
+- 概要に書かれた日付・期間・場所・受注開始日なども使う
 - 1つの記事から複数の予定を作ってよい（予約開始日は日付が確定、発売は「下旬」など、という場合は、予約を events、発売を undated に入れる）
 - 同じ内容の重複は1つにまとめる
 - 年が書かれていなければ公開日から推定する
 - name: 短く。グッズ名・商品名・イベント名・店名だけ。「予約」「発売」は含めない
   例: まるほぺ / ウエハース / 単行本41巻 / アニメイトカフェ / カラオケBanBan
-- kind: 予約開始なら"予約"、発売なら"発売"、イベント・カフェ・ポップアップ等なら"イベント"
+- kind: 予約開始・受注開始なら"予約"、発売なら"発売"、イベント・カフェ・ポップアップ等なら"イベント"
 - events の項目
   - start: 開始日 YYYY-MM-DD、end: 終了日 YYYY-MM-DD（1日だけならnull）
-  - place: 場所（見出しに書かれている場合のみ、なければnull）
+  - place: 場所（書かれている場合のみ、なければnull）
   - note: 1行の概要（なければnull）
 - undated の項目
   - month: 月 YYYY-MM
-  - when: 「上旬」「中旬」「下旬」「月内」など、見出しに書かれた表現（なければnull）
+  - when: 「上旬」「中旬」「下旬」「月内」など、書かれた表現（なければnull）
 - article: 元になった記事の番号
 
 返す形式:
 {"events":[{"article":0,"name":"","kind":"","start":"","end":null,"place":null,"note":null}],
  "undated":[{"article":0,"name":"","kind":"","month":"","when":null}]}
 
-見出し一覧:
+記事一覧:
 __ARTICLES__
 """
 
@@ -112,8 +119,10 @@ PROMPT_B = """今日は__TODAY__です。Google検索を使って、アニメ「
 """
 
 today = date.today()
-articles = {}
+UA = {"User-Agent": "Mozilla/5.0 (compatible; bluelock-calendar)"}
 
+# ---- 記事あつめ①：Googleニュース ----
+gn_articles = {}
 for q in QUERIES:
     url = ("https://news.google.com/rss/search?q="
            + urllib.parse.quote(q) + "&hl=ja&gl=JP&ceid=JP:ja")
@@ -129,14 +138,67 @@ for q in QUERIES:
         pub = date(p[0], p[1], p[2])
         if pub < today - timedelta(days=60):
             continue
-        articles[e.link] = (title, pub)
+        gn_articles[e.link] = (title, pub)
 
-# 新しい記事から順に並べる
-all_items = sorted(articles.items(), key=lambda kv: kv[1][1], reverse=True)
+# ---- 記事あつめ②：アニメ!アニメ!（見出し＋冒頭の概要） ----
+ani_articles = {}
+ART_RE = re.compile(r"/article/(\d{4})/(\d{2})/(\d{2})/\d+\.html")
+for page in range(1, ANIME_PAGES + 1):
+    url = ANIME_URL + ("" if page == 1 else "?page=" + str(page))
+    try:
+        resp = requests.get(url, headers=UA, timeout=20)
+        print("アニメ!アニメ! ページ", page, "| 状態:", resp.status_code)
+        if resp.status_code != 200:
+            continue
+        page_html = resp.text
+    except Exception as ex:
+        print("アニメ!アニメ! ページ", page, "| 失敗:", str(ex)[:100])
+        continue
+    found = {}
+    for href, inner in re.findall(r'<a\s[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                                  page_html, flags=re.S):
+        m = ART_RE.search(href)
+        if not m:
+            continue
+        link = urllib.parse.urljoin("https://animeanime.jp/", href)
+        text = htmllib.unescape(re.sub(r"<[^>]+>", " ", inner))
+        text = re.sub(r"\d{4}\.\d{1,2}\.\d{1,2}\s+[A-Za-z]{3}\s+\d{1,2}:\d{2}",
+                      " ", text)
+        text = re.sub(r"\s+", " ", text).replace(" 画像 ", " ").strip()
+        if not text:
+            continue
+        pub = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        found.setdefault(link, (pub, []))
+        if text not in found[link][1]:
+            found[link][1].append(text)
+    for link, (pub, texts) in found.items():
+        joined = " ".join(texts)
+        if "ブルーロック" not in joined:
+            continue
+        if pub < today - timedelta(days=60):
+            continue
+        ani_articles[link] = (joined[:350], pub)
+print("アニメ!アニメ!の記事:", len(ani_articles), "件")
+
+# Googleニュースの記事のうち、アニメ!アニメ!と同じものは省く
+ani_texts = [t for (t, p) in ani_articles.values()]
+
+
+def covered(title):
+    key = title[:18]
+    return any(key in t for t in ani_texts)
+
+
+gn_all = sorted(gn_articles.items(), key=lambda kv: kv[1][1], reverse=True)
+gn_new = [(l, tp) for (l, tp) in gn_all if not covered(tp[0])]
+
+all_items = sorted(list(ani_articles.items()) + gn_new,
+                   key=lambda kv: kv[1][1], reverse=True)
 items = all_items[:MAX_ARTICLES]
-print(len(all_items), "件の記事を見つけました（Geminiに送るのは", len(items), "件）")
+print(len(gn_all), "件のGoogleニュース記事、合計", len(all_items),
+      "件のうちGeminiに送るのは", len(items), "件")
 
-# 記事が0件のときは、古いbluelock.icsを残すため、ここで止める
+# 記事が0件のときは、古いbluelock.icsを残すためここで止める
 if not items:
     print("記事が取れなかったので、カレンダーは更新しません")
     sys.exit(1)
@@ -184,7 +246,7 @@ def write_ics(evs, months):
 
 
 def build_old(old_items):
-    """Gemini版を始める前の方法：見出しの日付を読む"""
+    """Gemini版を始める前の方法：見出しの日付を読む（Googleニュースだけ）"""
     out = {}
     seen = set()
     for link, (title, pub) in old_items:
@@ -240,7 +302,7 @@ def build_old(old_items):
 def run_fallback(reason):
     print(reason)
     print("従来の方法で作ります")
-    old = build_old(all_items)
+    old = build_old(gn_all)
     if not old:
         print("従来の方法でも予定が0件だったので、カレンダーは更新しません")
         sys.exit(1)
@@ -326,7 +388,7 @@ def add_event(ev, link, title, from_search):
         parts = ["【検索で補完・要確認】", ev.get("note"),
                  ("情報源: " + link) if link else None]
     else:
-        parts = [ev.get("note"), "記事: " + title, link]
+        parts = [ev.get("note"), "記事: " + title[:50], link]
     summary = name + (kind if kind in ("予約", "発売") else "")
     events[key] = dict(d=d, last=last, summary=summary,
                        place=ev.get("place"),
@@ -349,7 +411,7 @@ def add_pending(ev):
     pending[(name, kind, month)] = when
 
 
-# ---- 1段目：ニュースの見出し（まとめて1回） ----
+# ---- 1段目：ニュースの見出しと概要（まとめて1回） ----
 if not API_KEY:
     run_fallback("GEMINI_API_KEY が見つかりません")
 
@@ -371,7 +433,7 @@ for ev in res.get("undated", []):
     add_pending(ev)
 
 n1 = len(events)
-print("1段目（見出し）:", n1, "件")
+print("1段目（見出し・概要）:", n1, "件")
 
 if n1 == 0 and not pending:
     run_fallback("Geminiは成功しましたが、予定が1件も取れませんでした")
