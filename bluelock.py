@@ -4,7 +4,7 @@ from datetime import date, timedelta
 
 sys.stdout.reconfigure(line_buffering=True)
 START = time.time()
-TOTAL_SECONDS = 900  # 全体でこの秒数を超えたら、検索はあきらめる
+TOTAL_SECONDS = 900  # 全体でこの秒数を超えたら、残りはあきらめる
 
 
 def time_left():
@@ -17,6 +17,9 @@ QUERIES = ["ブルーロック 発売", "ブルーロック 予約", "ブルー�
 
 # 見出しにこの言葉があったらAIに渡さず除外（自由に追加OK）
 EXCLUDE = ["舞台", "実写", "THE STAGE", "ミュージカル", "綱啓永", "高橋", "菊池"]
+
+# 1回の問い合わせに入れる見出しの最大数
+MAX_ARTICLES = 60
 
 # 使うモデル名（上から順に試す）
 MODELS = ["gemini-3.5-flash", "gemini-3.6-flash",
@@ -122,8 +125,10 @@ for q in QUERIES:
             continue
         articles[e.link] = (title, pub)
 
-items = list(articles.items())
-print(len(items), "件の記事を見つけました")
+# 新しい記事から順に、最大 MAX_ARTICLES 件
+items = sorted(articles.items(), key=lambda kv: kv[1][1], reverse=True)
+items = items[:MAX_ARTICLES]
+print(len(articles), "件の記事を見つけました（使うのは", len(items), "件）")
 
 # 記事が0件のときは、古いbluelock.icsを残すため、ここで止める
 if not items:
@@ -132,15 +137,15 @@ if not items:
 
 
 def ask(prompt, search=False):
-    last = ""
     for model in MODELS:
-        if search and time_left() < 60:
+        if time_left() < 60:
             print("時間が足りないので中止します")
             return None
         url = ("https://generativelanguage.googleapis.com/v1beta/models/"
                + model + ":generateContent")
         body = {"contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0}}
+                "generationConfig": {"temperature": 0,
+                                     "maxOutputTokens": 8192}}
         if search:
             body["tools"] = [{"google_search": {}}]
         else:
@@ -153,11 +158,8 @@ def ask(prompt, search=False):
                              "Content-Type": "application/json"},
                     json=body, timeout=120)
             except requests.RequestException as ex:
-                last = model + ": " + str(ex)[:150]
-                if search:
-                    break  # 検索は、返事が来ないモデルは次へ
-                time.sleep(5)
-                continue
+                print("  失敗:", model, str(ex)[:120])
+                break  # 返事が来ないモデルは次へ
             if r.status_code == 200:
                 try:
                     parts = r.json()["candidates"][0]["content"]["parts"]
@@ -167,14 +169,15 @@ def ask(prompt, search=False):
                     print("使用モデル:", model, "(検索あり)" if search else "")
                     return data
                 except Exception as ex:
-                    last = model + ": 返答を読めませんでした " + str(ex)[:100]
+                    print("  失敗:", model, "返答を読めませんでした", str(ex)[:100])
                     break
-            last = model + ": HTTP " + str(r.status_code) + " " + r.text[:200]
+            print("  失敗:", model, "HTTP", r.status_code,
+                  r.text.replace("\n", " ")[:160])
             if r.status_code in (429, 500, 503) and attempt == 0:
-                time.sleep(20)
+                time.sleep(10)
                 continue
             break
-    print("Gemini失敗:", last)
+    print("Gemini失敗: 全部のモデルで失敗しました")
     return None
 
 
@@ -236,30 +239,25 @@ def add_pending(ev):
     pending[(name, kind, month)] = when
 
 
-# ---- 1段目：ニュースの見出し ----
-failed = False
-for i in range(0, len(items), 25):
-    chunk = items[i:i + 25]
-    listing = "\n".join(
-        f"{n}|{pub}|{title}" for n, (link, (title, pub)) in enumerate(chunk))
-    prompt = PROMPT_A.replace("__TODAY__", str(today)).replace("__ARTICLES__", listing)
-    res = ask(prompt)
-    if res is None:
-        failed = True
-        continue
-    for ev in res.get("events", []):
-        try:
-            link, (title, pub) = chunk[int(ev["article"])]
-        except Exception:
-            continue
-        add_event(ev, link, title, False)
-    for ev in res.get("undated", []):
-        add_pending(ev)
+# ---- 1段目：ニュースの見出し（まとめて1回） ----
+listing = "\n".join(
+    f"{n}|{pub}|{title}" for n, (link, (title, pub)) in enumerate(items))
+res = ask(PROMPT_A.replace("__TODAY__", str(today))
+          .replace("__ARTICLES__", listing))
 
 # 失敗したときは古いbluelock.icsを残すため、ここで止める
-if failed:
+if res is None:
     print("Geminiの処理に失敗したので、カレンダーは更新しません")
     sys.exit(1)
+
+for ev in res.get("events", []):
+    try:
+        link, (title, pub) = items[int(ev["article"])]
+    except Exception:
+        continue
+    add_event(ev, link, title, False)
+for ev in res.get("undated", []):
+    add_pending(ev)
 
 n1 = len(events)
 print("1段目（見出し）:", n1, "件")
