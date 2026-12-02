@@ -18,7 +18,7 @@ QUERIES = ["ブルーロック 発売", "ブルーロック 予約", "ブルー�
 # 見出しにこの言葉があったらAIに渡さず除外（自由に追加OK）
 EXCLUDE = ["舞台", "実写", "THE STAGE", "ミュージカル", "綱啓永", "高橋", "菊池"]
 
-# 1回の問い合わせに入れる見出しの最大数
+# Geminiに渡す見出しの最大数
 MAX_ARTICLES = 60
 
 # 使うモデル名（上から順に試す）
@@ -36,14 +36,20 @@ THEMES = [
 # お試し：検索を1回だけにする（元に戻すときは、この1行を消す）
 THEMES = THEMES[:1]
 
+# Geminiが失敗した日の「従来の方法」で、予定名を短くする言葉
+SHORT = ["アニメイトカフェ", "コラボカフェ", "ローソン", "ポップアップ",
+         "一番くじ", "ガチャ", "フェア", "カフェ",
+         "コミックス", "単行本", "Blu-ray", "DVD"]
+
+# 従来の方法のタイトルに【予約】などの括弧をつけるか
+# False: 「アニメイトカフェ予約」  True: 「【予約】ブルーロック アニメイトカフェ」
+USE_BRACKETS = False
+
 # 予定名の末尾につける識別用の空白文字
 MARK = "\u3164"
 KINDS = ("予約", "発売", "イベント")
 
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
-if not API_KEY:
-    print("GEMINI_API_KEY が見つかりません")
-    sys.exit(1)
 
 PROMPT_A = """今日は__TODAY__です。以下は、アニメ「ブルーロック」に関するニュース記事の見出し一覧です。
 各行は「番号|公開日|見出し」です。
@@ -125,15 +131,122 @@ for q in QUERIES:
             continue
         articles[e.link] = (title, pub)
 
-# 新しい記事から順に、最大 MAX_ARTICLES 件
-items = sorted(articles.items(), key=lambda kv: kv[1][1], reverse=True)
-items = items[:MAX_ARTICLES]
-print(len(articles), "件の記事を見つけました（使うのは", len(items), "件）")
+# 新しい記事から順に並べる
+all_items = sorted(articles.items(), key=lambda kv: kv[1][1], reverse=True)
+items = all_items[:MAX_ARTICLES]
+print(len(all_items), "件の記事を見つけました（Geminiに送るのは", len(items), "件）")
 
 # 記事が0件のときは、古いbluelock.icsを残すため、ここで止める
 if not items:
     print("記事が取れなかったので、カレンダーは更新しません")
     sys.exit(1)
+
+
+def esc(s):
+    return (str(s).replace("\\", "\\\\").replace(";", "\\;")
+            .replace(",", "\\,").replace("\n", "\\n"))
+
+
+def write_ics(evs, months):
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
+             "PRODID:-//bluelock-calendar//JP",
+             "X-WR-CALNAME:ブルーロック情報"]
+    for key, v in evs.items():
+        uid = hashlib.md5("|".join(map(str, key)).encode()).hexdigest()
+        end = v["last"] + timedelta(days=1)
+        lines += ["BEGIN:VEVENT", f"UID:{uid}@bluelock",
+                  f"DTSTAMP:{today:%Y%m%d}T000000Z",
+                  f"DTSTART;VALUE=DATE:{v['d']:%Y%m%d}",
+                  f"DTEND;VALUE=DATE:{end:%Y%m%d}",
+                  "SUMMARY:" + esc(v["summary"]) + MARK]
+        if v["place"]:
+            lines.append("LOCATION:" + esc(v["place"]))
+        if v["desc"]:
+            lines.append("DESCRIPTION:" + esc(v["desc"]))
+        if v["link"]:
+            lines.append("URL:" + v["link"])
+        lines.append("END:VEVENT")
+    # 日付未定のメモ（月ごとに1つ、その月の1日）
+    for month, memo in sorted(months.items()):
+        d = date.fromisoformat(month + "-01")
+        end = d + timedelta(days=1)
+        uid = hashlib.md5(("monthly|" + month).encode()).hexdigest()
+        lines += ["BEGIN:VEVENT", f"UID:{uid}@bluelock",
+                  f"DTSTAMP:{today:%Y%m%d}T000000Z",
+                  f"DTSTART;VALUE=DATE:{d:%Y%m%d}",
+                  f"DTEND;VALUE=DATE:{end:%Y%m%d}",
+                  "SUMMARY:" + esc(f"【日付未定】{int(month[5:7])}月分") + MARK,
+                  "DESCRIPTION:" + esc("\n".join(memo)),
+                  "END:VEVENT"]
+    lines.append("END:VCALENDAR")
+    with open("bluelock.ics", "w", encoding="utf-8", newline="") as f:
+        f.write("\r\n".join(lines) + "\r\n")
+
+
+def build_old(old_items):
+    """Gemini版を始める前の方法：見出しの日付を読む"""
+    out = {}
+    seen = set()
+    for link, (title, pub) in old_items:
+        # 期間（12月1日〜25日 など）を先に探す
+        r = re.search(
+            r"(\d{1,2})月(\d{1,2})日\s*[〜～~\-–]\s*(?:(\d{1,2})月)?(\d{1,2})日?",
+            title)
+        if r:
+            sm, sd = int(r.group(1)), int(r.group(2))
+            em = int(r.group(3)) if r.group(3) else sm
+            ed = int(r.group(4))
+        else:
+            m = re.search(r"(\d{1,2})月(\d{1,2})日", title)
+            if not m:
+                continue
+            sm, sd = int(m.group(1)), int(m.group(2))
+            em, ed = sm, sd
+
+        y = re.search(r"(20\d{2})年", title)
+        year = int(y.group(1)) if y else pub.year
+        try:
+            d = date(year, sm, sd)
+            if not y and d < pub - timedelta(days=30):
+                year += 1
+                d = date(year, sm, sd)
+            last = date(year, em, ed)
+            if last < d:
+                last = date(year + 1, em, ed)
+        except ValueError:
+            continue
+        if last < today - timedelta(days=7):
+            continue
+
+        name = next((w for w in SHORT if w in title), None)
+        if USE_BRACKETS:
+            tag = ("予約" if "予約" in title
+                   else "発売" if "発売" in title else "開催")
+            summary = (f"【{tag}】ブルーロック {name}" if name
+                       else f"【{tag}】{title}")
+        else:
+            suffix = ("予約" if "予約" in title
+                      else "発売" if "発売" in title else "")
+            summary = (name + suffix) if name else title
+
+        if (d, summary) in seen:
+            continue
+        seen.add((d, summary))
+        out[(link,)] = dict(d=d, last=last, summary=summary,
+                            place=None, desc="", link=link)
+    return out
+
+
+def run_fallback(reason):
+    print(reason)
+    print("従来の方法で作ります")
+    old = build_old(all_items)
+    if not old:
+        print("従来の方法でも予定が0件だったので、カレンダーは更新しません")
+        sys.exit(1)
+    write_ics(old, {})
+    print(len(old), "件のイベントを書き出しました（従来の方法）")
+    sys.exit(0)
 
 
 def ask(prompt, search=False):
@@ -150,33 +263,30 @@ def ask(prompt, search=False):
             body["tools"] = [{"google_search": {}}]
         else:
             body["generationConfig"]["responseMimeType"] = "application/json"
-        for attempt in range(2):
+        try:
+            r = requests.post(
+                url,
+                headers={"x-goog-api-key": API_KEY,
+                         "Content-Type": "application/json"},
+                json=body, timeout=90)
+        except requests.RequestException as ex:
+            print("  失敗:", model, str(ex)[:120])
+            continue  # 返事が来ないモデルは次へ
+        if r.status_code == 200:
             try:
-                r = requests.post(
-                    url,
-                    headers={"x-goog-api-key": API_KEY,
-                             "Content-Type": "application/json"},
-                    json=body, timeout=120)
-            except requests.RequestException as ex:
-                print("  失敗:", model, str(ex)[:120])
-                break  # 返事が来ないモデルは次へ
-            if r.status_code == 200:
-                try:
-                    parts = r.json()["candidates"][0]["content"]["parts"]
-                    text = "".join(x.get("text", "") for x in parts).strip()
-                    a, b = text.find("{"), text.rfind("}")
-                    data = json.loads(text[a:b + 1])
-                    print("使用モデル:", model, "(検索あり)" if search else "")
-                    return data
-                except Exception as ex:
-                    print("  失敗:", model, "返答を読めませんでした", str(ex)[:100])
-                    break
-            print("  失敗:", model, "HTTP", r.status_code,
-                  r.text.replace("\n", " ")[:160])
-            if r.status_code in (429, 500, 503) and attempt == 0:
-                time.sleep(10)
+                parts = r.json()["candidates"][0]["content"]["parts"]
+                text = "".join(x.get("text", "") for x in parts).strip()
+                a, b = text.find("{"), text.rfind("}")
+                data = json.loads(text[a:b + 1])
+                print("使用モデル:", model, "(検索あり)" if search else "")
+                return data
+            except Exception as ex:
+                print("  失敗:", model, "返答を読めませんでした", str(ex)[:100])
                 continue
-            break
+        print("  失敗:", model, "HTTP", r.status_code,
+              r.text.replace("\n", " ")[:160])
+        if search and r.status_code == 429:
+            break  # 検索の利用枠が足りないときは、ほかのモデルも試さない
     print("Gemini失敗: 全部のモデルで失敗しました")
     return None
 
@@ -240,15 +350,16 @@ def add_pending(ev):
 
 
 # ---- 1段目：ニュースの見出し（まとめて1回） ----
+if not API_KEY:
+    run_fallback("GEMINI_API_KEY が見つかりません")
+
 listing = "\n".join(
     f"{n}|{pub}|{title}" for n, (link, (title, pub)) in enumerate(items))
 res = ask(PROMPT_A.replace("__TODAY__", str(today))
           .replace("__ARTICLES__", listing))
 
-# 失敗したときは古いbluelock.icsを残すため、ここで止める
 if res is None:
-    print("Geminiの処理に失敗したので、カレンダーは更新しません")
-    sys.exit(1)
+    run_fallback("Gemini版が失敗しました")
 
 for ev in res.get("events", []):
     try:
@@ -262,9 +373,12 @@ for ev in res.get("undated", []):
 n1 = len(events)
 print("1段目（見出し）:", n1, "件")
 
+if n1 == 0 and not pending:
+    run_fallback("Geminiは成功しましたが、予定が1件も取れませんでした")
+
 # ---- 2段目：Google検索で補完（失敗しても止めない） ----
 for theme in THEMES:
-    if time_left() < 150:
+    if time_left() < 200:
         print("時間が足りないので、残りの検索は行いません")
         break
     res = ask(PROMPT_B.replace("__TODAY__", str(today))
@@ -291,45 +405,5 @@ for (name, kind, month), when in pending.items():
     months.setdefault(month, []).append(line)
 print("日付未定のメモ:", sum(len(v) for v in months.values()), "件")
 
-
-def esc(s):
-    return (str(s).replace("\\", "\\\\").replace(";", "\\;")
-            .replace(",", "\\,").replace("\n", "\\n"))
-
-
-lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
-         "PRODID:-//bluelock-calendar//JP",
-         "X-WR-CALNAME:ブルーロック情報"]
-for key, v in events.items():
-    uid = hashlib.md5("|".join(map(str, key)).encode()).hexdigest()
-    end = v["last"] + timedelta(days=1)
-    lines += ["BEGIN:VEVENT", f"UID:{uid}@bluelock",
-              f"DTSTAMP:{today:%Y%m%d}T000000Z",
-              f"DTSTART;VALUE=DATE:{v['d']:%Y%m%d}",
-              f"DTEND;VALUE=DATE:{end:%Y%m%d}",
-              "SUMMARY:" + esc(v["summary"]) + MARK]
-    if v["place"]:
-        lines.append("LOCATION:" + esc(v["place"]))
-    lines.append("DESCRIPTION:" + esc(v["desc"]))
-    if v["link"]:
-        lines.append("URL:" + v["link"])
-    lines.append("END:VEVENT")
-
-# 日付未定のメモ（月ごとに1つ、その月の1日）
-for month, memo in sorted(months.items()):
-    d = date.fromisoformat(month + "-01")
-    end = d + timedelta(days=1)
-    uid = hashlib.md5(("monthly|" + month).encode()).hexdigest()
-    lines += ["BEGIN:VEVENT", f"UID:{uid}@bluelock",
-              f"DTSTAMP:{today:%Y%m%d}T000000Z",
-              f"DTSTART;VALUE=DATE:{d:%Y%m%d}",
-              f"DTEND;VALUE=DATE:{end:%Y%m%d}",
-              "SUMMARY:" + esc(f"【日付未定】{int(month[5:7])}月分") + MARK,
-              "DESCRIPTION:" + esc("\n".join(memo)),
-              "END:VEVENT"]
-lines.append("END:VCALENDAR")
-
-with open("bluelock.ics", "w", encoding="utf-8", newline="") as f:
-    f.write("\r\n".join(lines) + "\r\n")
-
-print(len(events), "件のイベントを書き出しました")
+write_ics(events, months)
+print(len(events), "件のイベントを書き出しました（Gemini版）")
